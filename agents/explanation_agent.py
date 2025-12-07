@@ -1,11 +1,12 @@
-import random
+import asyncio
+import pandas as pd
+from typing import List, Tuple
 from utils.rag import get_rag_retriever
 from utils.llm_service import LLMService
-from agents.detection_agent import get_expert_rules_function # To access specific rule logic if needed for numeric breakdown
 
 class ExplanationAgent:
     """
-    An agent that generates explanations for flagged transactions.
+    An agent that generates explanations for flagged transactions in batches.
     """
 
     def __init__(self, rag_retriever=None, llm_service: LLMService = None, expert_rules_func=None):
@@ -16,33 +17,14 @@ class ExplanationAgent:
         self.llm_service = llm_service
         self.expert_rules_func = expert_rules_func
 
-    def explain(self, transaction, variant, detection_result, selected_dataset_name):
-        """
-        Generates an explanation for a transaction.
-        """
-        if variant == "C":
-            return self._numeric_breakdown(transaction, detection_result, selected_dataset_name)
-        elif variant == "D":
-            return self._narrative_explanation(transaction, detection_result)
-        else:
-            raise ValueError(f"Unknown variant: {variant}")
-
     def _numeric_breakdown(self, transaction, detection_result, selected_dataset_name):
         """
-        Generates a numeric risk-factor breakdown.
+        Generates a numeric risk-factor breakdown for a single transaction.
         """
-        prediction, confidence = detection_result
-        if not prediction:
-            return "No risk detected."
-
+        _, confidence = detection_result
         explanation = "Risk Factor Breakdown:\n"
         
-        # Use the specific expert rules function for the current dataset to generate breakdown
         if self.expert_rules_func:
-            # We need to call the expert_rules_func to see which rules triggered
-            # This is a simplified way; a more robust system might have rules return explanations directly.
-            rule_prediction, rule_confidence = self.expert_rules_func(transaction)
-            
             if selected_dataset_name == "creditcard":
                 if "scaled_amount" in transaction and transaction["scaled_amount"] > 2.0:
                     explanation += f"- High transaction amount: {transaction['scaled_amount']:.2f} (Confidence: 0.7)\n"
@@ -55,44 +37,64 @@ class ExplanationAgent:
                     explanation += f"- Large transfer draining account (Amount: {transaction['amount']:.2f})\n"
                 if transaction.get('isFlaggedFraud', 0) == 1:
                     explanation += f"- Transaction flagged by system (isFlaggedFraud: 1)\n"
-            # Add more dataset specific rules here if needed
         
         explanation += f"\nOverall Confidence: {confidence:.2f}"
         return explanation
 
-
-    def _narrative_explanation(self, transaction, detection_result):
+    async def explain_batch(self, transactions_df: pd.DataFrame, detection_results: List[Tuple[int, float]], variants: List[str], selected_dataset_name: str):
         """
-        Generates a coherent narrative explanation (RAG-enhanced) using LLM.
+        Generates a batch of explanations, handling numeric and narrative variants efficiently.
         """
-        prediction, confidence = detection_result
-        transaction_str = transaction.to_json()
+        final_explanations = [""] * len(transactions_df)
+        narrative_indices = []
+        narrative_data_for_llm = []
 
-        if not prediction:
-            if self.llm_service:
-                try:
-                    return self.llm_service.generate_narrative_explanation(transaction_str, "N/A", "Not Fraudulent")
-                except Exception as e:
-                    print(f"Error calling LLM for non-fraud narrative: {e}")
-                    return "The transaction appears to be legitimate (LLM failed to generate narrative)."
-            else:
-                return "The transaction appears to be legitimate."
+        # First pass: identify transactions needing a narrative explanation
+        for i, (detection_result, variant) in enumerate(zip(detection_results, variants)):
+            if detection_result[0] == 1 and variant == "D":
+                narrative_indices.append(i)
+                transaction_str = transactions_df.iloc[i].to_json()
+                query = f"Suspicious transaction data: {transaction_str}"
+                retrieved_docs = self.rag_retriever.retrieve(query, k=1)
+                rag_context = retrieved_docs[0] if retrieved_docs else "No relevant documents found."
+                
+                # Truncate RAG context to avoid exceeding token limits
+                truncated_rag_context = rag_context[:2000]
 
-        # Simulate RAG-enhanced narrative generation
-        query = f"Suspicious transaction data: {transaction_str}"
-        retrieved_docs = self.rag_retriever.retrieve(query, k=1)
-        rag_context = retrieved_docs[0] if retrieved_docs else "No relevant documents found."
+                narrative_data_for_llm.append({
+                    "transaction_str": transaction_str,
+                    "rag_context": truncated_rag_context,
+                    "detection_result_str": f"Fraudulent (Confidence: {detection_result[1]:.2f})"
+                })
 
-        if self.llm_service:
-            try:
-                return self.llm_service.generate_narrative_explanation(transaction_str, rag_context, f"Fraudulent (Confidence: {confidence:.2f})")
-            except Exception as e:
-                print(f"Error calling LLM for fraud narrative: {e}")
-                return (f"This transaction has been flagged as potentially fraudulent with a confidence of {confidence:.2f}. "
-                        f"Supporting evidence from our knowledge base:\n'{rag_context[:500]}...' (LLM failed to generate narrative)")
-        else:
-            narrative = (f"This transaction has been flagged as potentially fraudulent with a confidence of {confidence:.2f}. "
-                         f"The transaction exhibits characteristics similar to previously reported fraudulent activities. ")
-            if retrieved_docs:
-                narrative += f"\n\nSupporting evidence from our knowledge base:\n'{retrieved_docs[0][:500]}...'"
-            return narrative
+        # Batch call for all narrative explanations
+        narrative_explanations_llm = []
+        if narrative_data_for_llm and self.llm_service:
+            narrative_explanations_llm = await self.llm_service.generate_narrative_explanations_batch(
+                [d["transaction_str"] for d in narrative_data_for_llm],
+                [d["rag_context"] for d in narrative_data_for_llm],
+                [d["detection_result_str"] for d in narrative_data_for_llm]
+            )
+
+        # Create a map from original index to the narrative explanation
+        narrative_map = dict(zip(narrative_indices, narrative_explanations_llm))
+
+        # Second pass: construct the final list of explanations
+        for i, (detection_result, variant) in enumerate(zip(detection_results, variants)):
+            if detection_result[0] != 1:
+                final_explanations[i] = "Not Flagged"
+                continue
+
+            if variant == "C":
+                transaction = transactions_df.iloc[i]
+                final_explanations[i] = self._numeric_breakdown(transaction, detection_result, selected_dataset_name)
+            elif variant == "D":
+                # Retrieve the pre-fetched explanation
+                explanation = narrative_map.get(i)
+                if explanation:
+                    final_explanations[i] = explanation
+                else:
+                    # Fallback if LLM service failed for this specific item
+                    final_explanations[i] = f"This transaction has been flagged as potentially fraudulent with a confidence of {detection_result[1]:.2f}. (LLM failed to generate narrative)"
+        
+        return final_explanations

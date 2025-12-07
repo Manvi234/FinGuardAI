@@ -1,9 +1,10 @@
-import random
+import asyncio
+import pandas as pd
 from utils.llm_service import LLMService
 
 class DetectionAgent:
     """
-    An agent that detects fraudulent transactions.
+    An agent that detects fraudulent transactions in batches.
     """
 
     def __init__(self, expert_rules=None, llm_service: LLMService = None):
@@ -13,52 +14,58 @@ class DetectionAgent:
         self.expert_rules = expert_rules
         self.llm_service = llm_service
 
-    def detect(self, transaction, variant):
+    async def detect_batch(self, transactions_df: pd.DataFrame, variant: str):
         """
-        Detects if a transaction is fraudulent.
+        Detects fraudulent transactions in a batch.
+        Returns a list of (prediction, confidence) tuples.
         """
         if variant == "A":
-            return self._pure_llm_reasoning(transaction)
+            return await self._pure_llm_reasoning_batch(transactions_df)
         elif variant == "B":
-            return self._hybrid_reasoning(transaction)
+            return await self._hybrid_reasoning_batch(transactions_df)
         else:
             raise ValueError(f"Unknown variant: {variant}")
 
-    def _pure_llm_reasoning(self, transaction):
+    async def _pure_llm_reasoning_batch(self, transactions_df: pd.DataFrame):
         """
-        Uses LLM for pure reasoning (or simulates if LLM service is not provided).
+        Uses LLM for pure reasoning on a batch of transactions.
         """
-        if self.llm_service:
-            try:
-                # Convert transaction (pd.Series) to a string representation for the LLM
-                transaction_str = transaction.to_json()
-                prediction_str = self.llm_service.generate_detection_prediction(transaction_str)
-                prediction = int(prediction_str)
-                # LLMs don't typically provide a confidence score directly,
-                # so we can either simulate it or assume high confidence for a direct prediction.
-                confidence = 0.9 # Assuming high confidence for a direct LLM prediction
-                return prediction, confidence
-            except Exception as e:
-                print(f"Error calling LLM for detection: {e}")
-                # Fallback to random if LLM call fails
-                return random.choice([0, 1]), random.random()
-        else:
-            # Fallback to random simulation if no LLM service is provided
-            return random.choice([0, 1]), random.random()
+        if not self.llm_service:
+            # Fallback to random simulation if no LLM service
+            return [(random.choice([0, 1]), random.random()) for _ in range(len(transactions_df))]
 
-    def _hybrid_reasoning(self, transaction):
-        """
-        Combines LLM reasoning (or simulation) with expert rules.
-        """
-        llm_prediction, llm_confidence = self._pure_llm_reasoning(transaction)
+        # Convert DataFrame to a list of JSON strings for the LLM
+        transaction_strs = transactions_df.to_json(orient='records', lines=True).strip().split('\n')
+        
+        prediction_strs = await self.llm_service.generate_detection_predictions_batch(transaction_strs)
+        
+        results = []
+        for pred_str in prediction_strs:
+            prediction = int(pred_str)
+            confidence = 0.9 # Assuming high confidence for a direct LLM prediction
+            results.append((prediction, confidence))
+        return results
 
-        if self.expert_rules:
+    async def _hybrid_reasoning_batch(self, transactions_df: pd.DataFrame):
+        """
+        Combines LLM reasoning with expert rules for a batch.
+        """
+        llm_results = await self._pure_llm_reasoning_batch(transactions_df)
+
+        if not self.expert_rules:
+            return llm_results
+
+        final_results = []
+        for i, (llm_prediction, llm_confidence) in enumerate(llm_results):
+            transaction = transactions_df.iloc[i]
             rule_prediction, rule_confidence = self.expert_rules(transaction)
+            
+            # Simple average for hybrid result
             final_prediction = int(round(0.5 * llm_prediction + 0.5 * rule_prediction))
             final_confidence = 0.5 * llm_confidence + 0.5 * rule_confidence
-            return final_prediction, final_confidence
-        else:
-            return llm_prediction, llm_confidence
+            final_results.append((final_prediction, final_confidence))
+            
+        return final_results
 
 def expert_rules_creditcard(transaction):
     """

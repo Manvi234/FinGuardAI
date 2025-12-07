@@ -1,5 +1,6 @@
 import pandas as pd
 import os
+import numpy as np
 from pypdf import PdfReader
 from sklearn.preprocessing import StandardScaler, OneHotEncoder
 
@@ -42,6 +43,11 @@ def preprocess_creditcard_data(df):
     df['scaled_amount'] = StandardScaler().fit_transform(df['Amount'].values.reshape(-1, 1))
     df['scaled_time'] = StandardScaler().fit_transform(df['Time'].values.reshape(-1, 1))
     df.drop(['Time', 'Amount'], axis=1, inplace=True)
+    
+    # Simulate a "golden set" of analyst preferences for explanation style
+    np.random.seed(42) # for reproducibility
+    df['golden_explanation_preference'] = np.random.choice(['C', 'D'], size=len(df), p=[0.5, 0.5])
+    
     return df
 
 def preprocess_paysim_data(df):
@@ -60,7 +66,13 @@ def preprocess_paysim_data(df):
     for col in ['amount', 'oldbalanceOrig', 'newbalanceOrig', 'oldbalanceDest', 'newbalanceDest']:
          df[col] = StandardScaler().fit_transform(df[col].values.reshape(-1, 1))
 
-    return df.fillna(0)
+    df = df.fillna(0)
+
+    # Simulate a "golden set" with a 7:3 preference for Variant D
+    np.random.seed(42) # for reproducibility
+    df['golden_explanation_preference'] = np.random.choice(['C', 'D'], size=len(df), p=[0.7, 0.3])
+    
+    return df
 
 
 def preprocess_card_transdata_data(df):

@@ -9,3 +9,4 @@ pypdf
 huggingface-hub
 groq
 python-dotenv
+httpx
