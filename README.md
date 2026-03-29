@@ -1,4 +1,4 @@
-# FinGuard-AI: Self-Optimizing Fraud Detection with Multi-Agent LLMs, RAG, and A/B Testing
+# FinGuard-AI: Self-Optimizing Fraud Detection with Multi-Agent LLMs, RAG, and A/B Testing 
 
 ## Project Overview
 
